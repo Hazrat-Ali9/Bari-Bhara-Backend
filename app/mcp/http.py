@@ -15,16 +15,20 @@ MCP_PATH = "/mcp"
 
 
 class RequireApiKey:
-    """If MCP_API_KEY is set, every /mcp request must send it in the X-API-Key header."""
+    """If MCP_API_KEY is set, every /mcp request must send it in the X-API-Key header.
 
-    def __init__(self, app: ASGIApp, api_key: str | None) -> None:
+    With required=True (production) requests are rejected when no key is configured.
+    """
+
+    def __init__(self, app: ASGIApp, api_key: str | None, required: bool = False) -> None:
         self.app = app
         self.api_key = api_key
+        self.required = required
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self.api_key and scope["type"] == "http":
+        if (self.api_key or self.required) and scope["type"] == "http":
             sent = dict(scope["headers"]).get(b"x-api-key", b"").decode()
-            if not hmac.compare_digest(sent, self.api_key):
+            if not self.api_key or not hmac.compare_digest(sent, self.api_key):
                 response = JSONResponse(
                     {"detail": "Missing or invalid X-API-Key", "code": "unauthorized"},
                     status_code=401,
@@ -37,7 +41,7 @@ class RequireApiKey:
 def mount_mcp(app: FastAPI, settings: Settings) -> None:
     # The SDK's default DNS-rebinding guard only accepts localhost Host headers, which
     # would reject every request on Render. Locally keep the guard; in production the
-    # endpoint is public by design (optionally protected by MCP_API_KEY).
+    # endpoint is only served when MCP_API_KEY is configured.
     security = (
         TransportSecuritySettings(enable_dns_rebinding_protection=False)
         if settings.is_production
@@ -51,4 +55,5 @@ def mount_mcp(app: FastAPI, settings: Settings) -> None:
     )
     # A plain Route (not Mount) so /mcp matches exactly without a redirect to /mcp/,
     # and unknown API paths keep FastAPI's JSON 404.
-    app.router.routes.append(Route(MCP_PATH, endpoint=RequireApiKey(mcp_app, settings.MCP_API_KEY)))
+    guarded = RequireApiKey(mcp_app, settings.MCP_API_KEY, required=settings.is_production)
+    app.router.routes.append(Route(MCP_PATH, endpoint=guarded))
